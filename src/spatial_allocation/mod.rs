@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use bresenham::Bresenham;
 
 use crate::{
-    IntersectionType, LeaderFollowerZones, MapfResult, SemanticPlan, SemanticWaypoint, mapf_post,
+    IntersectionType, MapfResult, SemanticPlan, SemanticWaypoint, mapf_post,
 };
 
 #[derive(Clone)]
@@ -242,17 +242,14 @@ impl TrajectoryAllocation {
 pub struct AllocationField {
     grid_space: Vec<Vec<Option<TrajectoryAllocation>>>,
     plan: SemanticPlan,
-    leader_follower: LeaderFollowerZones,
     cell_by_agent: HashMap<usize, HashSet<(usize, usize)>>,
 }
 
 impl AllocationField {
     fn create(plan: SemanticPlan, width: usize, height: usize) -> Self {
-        let leader_follower = plan.figure_out_leader_follower_zone();
         Self {
             grid_space: vec![vec![None; height]; width],
             plan,
-            leader_follower,
             cell_by_agent: HashMap::default(),
         }
     }
@@ -323,43 +320,24 @@ impl AllocationField {
         // we need to apply rules for allocation.
         // In the event the two agents have no relationship at that time step
         // partition the space by who ever is nearer.
-        // In the event the relationship is a leader follower one give priority
-        // to the leader.
         // In the event the relationship is an intersection based relationship,
         // give priority to the agent that is leaving the junction.
         else if previous_alloc.priority == alloc.priority {
-            // Follower logic for tie-breaking.
-            if let Some((_mode, priority, cluster_id)) = self
-                .leader_follower
-                .allocation_strategy
-                .get(&previous_alloc.to_wp())
-                && let Some((_mode2, priority2, cluster_id2)) =
-                    self.leader_follower.allocation_strategy.get(&alloc.to_wp())
-                && cluster_id == cluster_id2
-            {
-                if priority <= priority2 {
-                    self.grid_space[x][y] = Some(previous_alloc.clone());
-                    return;
-                } else {
-                    self.update_spot(alloc, x, y);
-                    return;
-                }
-            }
-
-            // Logic for intersections
+            // Logic for intersections: give priority to the leading agent.
             if let Some(intersection_type) = self
                 .plan
                 .is_intersection_participant(&previous_alloc.to_wp())
             {
                 if let IntersectionType::Lead(followers) = intersection_type {
                     if followers.contains(&alloc.to_wp()) {
-                        self.update_spot(alloc, x, y);
+                        // previous_alloc leads alloc; keep previous_alloc.
                         return;
                     }
                 } else if let IntersectionType::Next(leaders) = intersection_type
                     && leaders.contains(&alloc.to_wp())
                 {
-                    self.update_spot(&previous_alloc, x, y);
+                    // alloc leads previous_alloc; alloc wins.
+                    self.update_spot(alloc, x, y);
                     return;
                 }
             }
