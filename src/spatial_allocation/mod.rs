@@ -65,13 +65,28 @@ impl Grid2D {
         trajectories: &MapfResult,
         positions: &[CurrentPosition],
     ) -> AllocationField {
-        let semantic_plan = mapf_post(trajectories);
+        self.allocate_trajectory_with_semantic_plan(
+            trajectories,
+            positions,
+            &mapf_post(trajectories),
+        )
+    }
+
+    pub fn allocate_trajectory_with_semantic_plan(
+        &self,
+        trajectories: &MapfResult,
+        positions: &[CurrentPosition],
+        semantic_plan: &SemanticPlan,
+    ) -> AllocationField {
         let semantic_positions: Vec<SemanticWaypoint> =
             positions.iter().map(|p| p.semantic_position).collect();
         let assignment = semantic_plan.get_claim_dict(&semantic_positions);
 
-        let mut allocation_field =
-            AllocationField::create(semantic_plan, self.width.max(1000), self.height.max(1000));
+        let mut allocation_field = AllocationField::create(
+            semantic_plan.clone(),
+            self.width.max(1000),
+            self.height.max(1000),
+        );
 
         for (agent, traj) in trajectories.trajectories.iter().enumerate() {
             let Some(region) = assignment.get(&agent) else {
@@ -150,7 +165,6 @@ impl Grid2D {
         }
         allocation_field
     }
-
     fn blur(
         &self,
         trajectory_alloc: &TrajectoryAllocation,
