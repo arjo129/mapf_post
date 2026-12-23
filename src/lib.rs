@@ -10,9 +10,7 @@ use parry2d::shape::Shape;
 
 pub use parry2d::na;
 pub use parry2d::shape;
-use petgraph::algo::toposort;
 use petgraph::graph::DiGraph;
-use petgraph::visit::EdgeRef;
 
 pub mod spatial_allocation;
 
@@ -537,29 +535,27 @@ impl SemanticPlan {
         let Some(q) = self.potential_successors.get(wp_id) else {
             return None;
         };
-        if self.is_follower(waypoint).is_empty() {
-            if p.len() > 1 {
-                let mut children = HashSet::new();
-                for &wp in p {
-                    let wp = self.waypoints[wp];
-                    if wp.agent == waypoint.agent {
-                        continue;
-                    }
-                    children.insert(wp);
+        if p.len() > 1 {
+            let mut children = HashSet::new();
+            for &wp in p {
+                let wp = self.waypoints[wp];
+                if wp.agent == waypoint.agent {
+                    continue;
                 }
-                return Some(IntersectionType::Next(children));
+                children.insert(wp);
             }
-            if q.len() > 1 {
-                let mut children = HashSet::new();
-                for &wp in p {
-                    let wp = self.waypoints[wp];
-                    if wp.agent == waypoint.agent {
-                        continue;
-                    }
-                    children.insert(wp);
+            return Some(IntersectionType::Next(children));
+        }
+        if q.len() > 1 {
+            let mut children = HashSet::new();
+            for &wp in q {
+                let wp = self.waypoints[wp];
+                if wp.agent == waypoint.agent {
+                    continue;
                 }
-                return Some(IntersectionType::Lead(children));
+                children.insert(wp);
             }
+            return Some(IntersectionType::Lead(children));
         }
         None
     }
@@ -641,181 +637,6 @@ impl SemanticPlan {
         }
 
         followers
-    }
-
-    pub fn figure_out_leader_follower_zone(&self) -> LeaderFollowerZones {
-        let mut follow_graph = DiGraph::new();
-
-        let mut wp_to_nodeid = HashMap::new();
-        for wp in &self.waypoints {
-            let node_id = follow_graph.add_node(*wp);
-            wp_to_nodeid.insert(*wp, node_id);
-        }
-
-        // Determine follower relationship
-        for wp in &self.waypoints {
-            let vec = self.is_follower(wp);
-            for leader in vec {
-                let Some(leader) = wp_to_nodeid.get(&leader) else {
-                    continue;
-                };
-                let Some(follower) = wp_to_nodeid.get(wp) else {
-                    continue;
-                };
-                follow_graph.add_edge(*leader, *follower, ());
-            }
-        }
-
-        // At each timestep cluster the follower graphs
-        let p = cluster(&follow_graph);
-        let p: Vec<_> = p
-            .iter()
-            .map(|(k, v)| {
-                (
-                    *k,
-                    v.iter()
-                        .map(|node_index| follow_graph[*node_index])
-                        .collect::<Vec<_>>(),
-                )
-            })
-            .collect();
-
-        let mut wp_to_cluster: HashMap<SemanticWaypoint, usize> = HashMap::new();
-        for (cluster_id, agent_waypoints) in &p {
-            for agent_waypoint in agent_waypoints {
-                wp_to_cluster.insert(*agent_waypoint, *cluster_id);
-            }
-        }
-
-        // Then for each cluster perform a topo-sort and figure out who is the leader
-        let mut cluster_to_leader = HashMap::new();
-        let mut leader_to_cluster = HashMap::new();
-
-        let mut allocation_strategy: HashMap<SemanticWaypoint, (AllocationStrategy, usize, usize)> =
-            HashMap::new();
-
-        for (cluster_id, agent_waypoint) in &p {
-            let mut sub_graph = DiGraph::new();
-            let mut wp_to_nodeid = HashMap::new();
-            for agent_waypoint in agent_waypoint {
-                let node_id = sub_graph.add_node(*agent_waypoint);
-                wp_to_nodeid.insert(*agent_waypoint, node_id);
-            }
-
-            for edge in follow_graph.edge_references() {
-                let target = follow_graph[edge.target()];
-                let source = follow_graph[edge.source()];
-
-                let Some(source_id) = wp_to_nodeid.get(&source) else {
-                    continue;
-                };
-
-                let Some(target_id) = wp_to_nodeid.get(&target) else {
-                    continue;
-                };
-
-                sub_graph.add_edge(*source_id, *target_id, ());
-            }
-
-            // Extract prime leader
-            let ts = toposort(&sub_graph, None);
-            let ts: Vec<_> = ts.unwrap().iter().map(|v| sub_graph[*v]).collect();
-            if let Some(&leader) = ts.first()
-                && ts.len() > 1
-            {
-                cluster_to_leader.insert(cluster_id, leader);
-                leader_to_cluster.insert(leader, cluster_id);
-                allocation_strategy.insert(
-                    ts[0],
-                    (AllocationStrategy::Leader(0.0, 0.0), 0, *cluster_id),
-                );
-                for i in 1..ts.len() {
-                    allocation_strategy.insert(
-                        ts[i],
-                        (
-                            AllocationStrategy::Follower(ts[i - 1].agent),
-                            i,
-                            *cluster_id,
-                        ),
-                    );
-                }
-            }
-        }
-
-        // Now that we have prime leaders, extract the exact follow groups and determine follow
-        // sections in the plan
-        let mut leaders: Vec<_> = leader_to_cluster.keys().cloned().collect();
-
-        leaders.sort_by(|&a, &b| b.trajectory_index.cmp(&a.trajectory_index));
-
-        // Get a new "leader segment".
-        let mut leader_to_leader_segments: HashMap<SemanticWaypoint, usize> = HashMap::new();
-        let mut leader_segment_to_leader: HashMap<usize, HashSet<SemanticWaypoint>> =
-            HashMap::new();
-        let mut last_lead_segment = 1usize;
-
-        for leader in leaders {
-            let mut hypothetical_leader = leader;
-            hypothetical_leader.trajectory_index += 1;
-            if let Some(leader_segment) = leader_to_leader_segments.get(&hypothetical_leader)
-                && let Some(leaders) = leader_segment_to_leader.get_mut(leader_segment)
-            {
-                leaders.insert(leader);
-                leader_to_leader_segments.insert(leader, *leader_segment);
-                continue;
-            }
-            leader_segment_to_leader.insert(
-                last_lead_segment,
-                HashSet::from_iter([leader].iter().cloned()),
-            );
-            leader_to_leader_segments.insert(leader, last_lead_segment);
-            last_lead_segment += 1;
-        }
-
-        // This table contains the lead segment that we will allocate free space up to for the leader.
-        let mut allocate_till: HashMap<SemanticWaypoint, SemanticWaypoint> = HashMap::new();
-        for (_, lead_members) in leader_segment_to_leader.iter() {
-            let mut lead_member_buckets: HashMap<usize, Vec<&SemanticWaypoint>> = HashMap::new();
-
-            for lead in lead_members {
-                if let Some(agents) = lead_member_buckets.get_mut(&lead.agent) {
-                    agents.push(lead);
-                }
-                lead_member_buckets.insert(lead.agent, vec![lead]);
-            }
-
-            // TODO(arjoc): Dont need a hashmap
-            for (_, mut p) in lead_member_buckets {
-                p.sort_by(|&a, &b| a.trajectory_index.cmp(&b.trajectory_index));
-
-                // TODO(arjoc): verify if the lead segment actually needs sorting or a max is sufficient.
-                let Some(&sem_wp) = p.first() else {
-                    continue;
-                };
-
-                if p.len() <= 1 {
-                    allocate_till.insert(*sem_wp, *sem_wp);
-                    continue;
-                }
-
-                let mut last_upd = 0;
-                for next_wp in 1..p.len() {
-                    if p[next_wp].trajectory_index - p[next_wp - 1].trajectory_index > 1
-                        || next_wp == p.len() - 1
-                    {
-                        let lead_segment = *p[next_wp];
-                        for id in last_upd..next_wp {
-                            allocate_till.insert(*p[id], lead_segment);
-                        }
-                        last_upd = next_wp;
-                    }
-                }
-            }
-        }
-
-        LeaderFollowerZones {
-            allocation_strategy,
-        }
     }
 
     pub fn get_claim_dict(
@@ -931,43 +752,10 @@ pub enum AllocationStrategy {
     Vicinity,
 }
 
-/// Leader-follower zones describe space time regions in which leader-follower relationships hold
-pub(crate) struct LeaderFollowerZones {
-    pub(crate) allocation_strategy: HashMap<SemanticWaypoint, (AllocationStrategy, usize, usize)>,
-}
-
 #[derive(Debug, Clone)]
 pub enum IntersectionType {
     Lead(HashSet<SemanticWaypoint>),
     Next(HashSet<SemanticWaypoint>),
-}
-
-fn cluster(g: &DiGraph<SemanticWaypoint, ()>) -> HashMap<usize, Vec<petgraph::prelude::NodeIndex>> {
-    let mut node_sets = petgraph::unionfind::UnionFind::new(g.node_count());
-    for edge in g.edge_references() {
-        let (a, b) = (edge.source(), edge.target());
-
-        // union the two nodes of the edge
-        node_sets.union(a.index(), b.index());
-    }
-
-    // 4. Organize nodes into clusters (groups) using a HashMap.
-    // The keys will be the canonical set IDs, and values will be lists of nodes in that cluster.
-    let mut clusters = HashMap::new();
-
-    for node_idx in g.node_indices() {
-        let raw_idx = node_idx.index();
-        // Find the canonical root (set ID) for this node
-        let set_id = node_sets.find(raw_idx);
-
-        // Add the node to the corresponding cluster list
-        clusters
-            .entry(set_id)
-            .or_insert_with(Vec::new)
-            .push(node_idx);
-    }
-
-    clusters
 }
 
 /// Pose Trajectory
@@ -1567,5 +1355,116 @@ mod tests {
         // Window plan at t=1 with lookahead 2 (covers t=1, 2)
         let window_plan2 = session.plan_window(1, 2);
         assert_eq!(window_plan2.waypoints.len(), 4);
+    }
+
+    #[test]
+    fn test_is_intersection_participant_lead_and_next() {
+        // Cross junction: agent 0 crosses (1, 0) at t=1; agent 1 crosses (1, 0) at t=2.
+        let mapf_result = MapfResult {
+            trajectories: vec![
+                vec![
+                    Isometry2::new(Vector2::new(0.0, 0.0), 0.0),
+                    Isometry2::new(Vector2::new(1.0, 0.0), 0.0),
+                    Isometry2::new(Vector2::new(2.0, 0.0), 0.0),
+                    Isometry2::new(Vector2::new(2.0, 0.0), 0.0),
+                ],
+                vec![
+                    Isometry2::new(Vector2::new(1.0, -1.0), 0.0),
+                    Isometry2::new(Vector2::new(1.0, -1.0), 0.0),
+                    Isometry2::new(Vector2::new(1.0, 0.0), 0.0),
+                    Isometry2::new(Vector2::new(1.0, 1.0), 0.0),
+                ],
+            ]
+            .into_iter()
+            .map(|poses| Trajectory { poses })
+            .collect(),
+            footprints: vec![
+                Arc::new(parry2d::shape::Ball::new(0.49)),
+                Arc::new(parry2d::shape::Ball::new(0.49)),
+            ],
+            discretization_timestep: 1.0,
+        };
+
+        let plan = mapf_post(&mapf_result);
+
+        // Agent 0 at t=1 leads agent 1's crossing at t=2 (q contains agent 1's waypoint, not p).
+        let a1 = SemanticWaypoint { agent: 0, trajectory_index: 1 };
+        let b2 = SemanticWaypoint { agent: 1, trajectory_index: 2 };
+        match plan.is_intersection_participant(&a1) {
+            Some(IntersectionType::Lead(followers)) => {
+                assert!(
+                    followers.contains(&b2),
+                    "Expected Lead followers to contain {:?}, got {:?}",
+                    b2,
+                    followers
+                );
+            }
+            other => std::panic!("Expected IntersectionType::Lead, got {:?}", other),
+        }
+
+        // Agent 1 at t=2 depends on agent 0's crossing at t=1.
+        match plan.is_intersection_participant(&b2) {
+            Some(IntersectionType::Next(leaders)) => {
+                assert!(
+                    leaders.contains(&a1),
+                    "Expected Next leaders to contain {:?}, got {:?}",
+                    a1,
+                    leaders
+                );
+            }
+            other => std::panic!("Expected IntersectionType::Next, got {:?}", other),
+        }
+    }
+
+    #[test]
+    fn test_allocate_trajectory_revisiting_t_junction_no_panic() {
+        use crate::spatial_allocation::{CurrentPosition, Grid2D};
+        use parry2d::shape::Ball;
+
+        // Two agents swap positions in a T-junction by backing into a stem and re-entering
+        // the corridor in reverse order, revisiting shared cells multiple times.
+        let footprint = Arc::new(Ball::new(0.45));
+        let traj0 = Trajectory {
+            poses: vec![
+                Isometry2::new(Vector2::new(1.0, 2.0), 0.0),
+                Isometry2::new(Vector2::new(2.0, 2.0), 0.0),
+                Isometry2::new(Vector2::new(2.0, 1.0), 0.0), // enter siding
+                Isometry2::new(Vector2::new(2.0, 1.0), 0.0), // wait in siding
+                Isometry2::new(Vector2::new(2.0, 2.0), 0.0), // re-enter corridor
+                Isometry2::new(Vector2::new(3.0, 2.0), 0.0),
+            ],
+        };
+        let traj1 = Trajectory {
+            poses: vec![
+                Isometry2::new(Vector2::new(3.0, 2.0), 0.0),
+                Isometry2::new(Vector2::new(3.0, 2.0), 0.0),
+                Isometry2::new(Vector2::new(2.0, 2.0), 0.0), // pass junction
+                Isometry2::new(Vector2::new(1.0, 2.0), 0.0),
+                Isometry2::new(Vector2::new(1.0, 2.0), 0.0),
+                Isometry2::new(Vector2::new(1.0, 2.0), 0.0),
+            ],
+        };
+
+        let mapf_result = MapfResult {
+            trajectories: vec![traj0, traj1],
+            footprints: vec![footprint.clone(), footprint],
+            discretization_timestep: 1.0,
+        };
+
+        let grid = Grid2D::new(vec![vec![0i8; 20]; 20], 0.5);
+        let positions = vec![
+            CurrentPosition {
+                semantic_position: SemanticWaypoint { agent: 0, trajectory_index: 0 },
+                real_position: (1.0, 2.0),
+            },
+            CurrentPosition {
+                semantic_position: SemanticWaypoint { agent: 1, trajectory_index: 0 },
+                real_position: (3.0, 2.0),
+            },
+        ];
+
+        let field = grid.allocate_trajectory(&mapf_result, &positions);
+        assert!(field.get_alloc_for_agent(0).is_some());
+        assert!(field.get_alloc_for_agent(1).is_some());
     }
 }

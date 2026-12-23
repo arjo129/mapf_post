@@ -3,7 +3,7 @@ use std::collections::{HashMap, HashSet, VecDeque};
 use bresenham::Bresenham;
 
 use crate::{
-    IntersectionType, LeaderFollowerZones, MapfResult, SemanticPlan, SemanticWaypoint, mapf_post,
+    IntersectionType, MapfResult, SemanticPlan, SemanticWaypoint, mapf_post,
 };
 
 #[derive(Clone)]
@@ -72,6 +72,15 @@ impl Grid2D {
         )
     }
 
+    pub fn allocate_trajectory_with_plan(
+        &self,
+        trajectories: &MapfResult,
+        semantic_plan: &SemanticPlan,
+        positions: &[CurrentPosition],
+    ) -> AllocationField {
+        self.allocate_trajectory_with_semantic_plan(trajectories, positions, semantic_plan)
+    }
+
     pub fn allocate_trajectory_with_semantic_plan(
         &self,
         trajectories: &MapfResult,
@@ -82,11 +91,7 @@ impl Grid2D {
             positions.iter().map(|p| p.semantic_position).collect();
         let assignment = semantic_plan.get_claim_dict(&semantic_positions);
 
-        let mut allocation_field = AllocationField::create(
-            semantic_plan.clone(),
-            self.width.max(1000),
-            self.height.max(1000),
-        );
+        let mut allocation_field = AllocationField::create(self.width, self.height);
 
         for (agent, traj) in trajectories.trajectories.iter().enumerate() {
             let Some(region) = assignment.get(&agent) else {
@@ -115,6 +120,7 @@ impl Grid2D {
                             },
                             &(rx, ry),
                             &mut allocation_field,
+                            semantic_plan,
                             self.blur_radius,
                         );
                     }
@@ -128,6 +134,7 @@ impl Grid2D {
                     },
                     &start_coords,
                     &mut allocation_field,
+                    semantic_plan,
                     self.blur_radius,
                 );
 
@@ -148,6 +155,7 @@ impl Grid2D {
                         },
                         &(x, y),
                         &mut allocation_field,
+                        semantic_plan,
                         self.blur_radius,
                     );
                 }
@@ -159,6 +167,7 @@ impl Grid2D {
                     },
                     &end_coords,
                     &mut allocation_field,
+                    semantic_plan,
                     self.blur_radius,
                 );
             }
@@ -170,6 +179,7 @@ impl Grid2D {
         trajectory_alloc: &TrajectoryAllocation,
         start_cell: &(isize, isize),
         grid_space: &mut AllocationField,
+        plan: &SemanticPlan,
         max_dist: f32,
     ) {
         let mut queue = VecDeque::new();
@@ -178,7 +188,7 @@ impl Grid2D {
         if start_cell.0 >= 0 && start_cell.1 >= 0 {
             visited.insert((start_cell.0 as usize, start_cell.1 as usize));
         }
-        grid_space.mark(start_cell.0, start_cell.1, trajectory_alloc);
+        grid_space.mark(start_cell.0, start_cell.1, trajectory_alloc, plan);
         while let Some(((x, y), dist)) = queue.pop_front() {
             if dist + 1.0 > max_dist {
                 continue;
@@ -214,7 +224,7 @@ impl Grid2D {
                         priority: trajectory_alloc.priority,
                         dist_from_center: dist + 1.0,
                     };
-                    grid_space.mark(nx as isize, ny as isize, &alloc);
+                    grid_space.mark(nx as isize, ny as isize, &alloc, plan);
                 }
             }
         }
@@ -241,18 +251,13 @@ impl TrajectoryAllocation {
 /// based on its original MAPF plan
 pub struct AllocationField {
     grid_space: Vec<Vec<Option<TrajectoryAllocation>>>,
-    plan: SemanticPlan,
-    leader_follower: LeaderFollowerZones,
     cell_by_agent: HashMap<usize, HashSet<(usize, usize)>>,
 }
 
 impl AllocationField {
-    fn create(plan: SemanticPlan, width: usize, height: usize) -> Self {
-        let leader_follower = plan.figure_out_leader_follower_zone();
+    fn create(width: usize, height: usize) -> Self {
         Self {
             grid_space: vec![vec![None; height]; width],
-            plan,
-            leader_follower,
             cell_by_agent: HashMap::default(),
         }
     }
@@ -284,7 +289,7 @@ impl AllocationField {
         }
     }
 
-    fn mark(&mut self, x: isize, y: isize, alloc: &TrajectoryAllocation) {
+    fn mark(&mut self, x: isize, y: isize, alloc: &TrajectoryAllocation, plan: &SemanticPlan) {
         if x < 0 || y < 0 {
             return;
         }
@@ -323,43 +328,23 @@ impl AllocationField {
         // we need to apply rules for allocation.
         // In the event the two agents have no relationship at that time step
         // partition the space by who ever is nearer.
-        // In the event the relationship is a leader follower one give priority
-        // to the leader.
         // In the event the relationship is an intersection based relationship,
         // give priority to the agent that is leaving the junction.
         else if previous_alloc.priority == alloc.priority {
-            // Follower logic for tie-breaking.
-            if let Some((_mode, priority, cluster_id)) = self
-                .leader_follower
-                .allocation_strategy
-                .get(&previous_alloc.to_wp())
-                && let Some((_mode2, priority2, cluster_id2)) =
-                    self.leader_follower.allocation_strategy.get(&alloc.to_wp())
-                && cluster_id == cluster_id2
-            {
-                if priority <= priority2 {
-                    self.grid_space[x][y] = Some(previous_alloc.clone());
-                    return;
-                } else {
-                    self.update_spot(alloc, x, y);
-                    return;
-                }
-            }
-
-            // Logic for intersections
-            if let Some(intersection_type) = self
-                .plan
-                .is_intersection_participant(&previous_alloc.to_wp())
+            // Logic for intersections: give priority to the leading agent.
+            if let Some(intersection_type) =
+                plan.is_intersection_participant(&previous_alloc.to_wp())
             {
                 if let IntersectionType::Lead(followers) = intersection_type {
                     if followers.contains(&alloc.to_wp()) {
-                        self.update_spot(alloc, x, y);
+                        // previous_alloc leads alloc; keep previous_alloc.
                         return;
                     }
                 } else if let IntersectionType::Next(leaders) = intersection_type
                     && leaders.contains(&alloc.to_wp())
                 {
-                    self.update_spot(&previous_alloc, x, y);
+                    // alloc leads previous_alloc; alloc wins.
+                    self.update_spot(alloc, x, y);
                     return;
                 }
             }
@@ -568,5 +553,73 @@ mod tests {
         let (c1x, c1y) = grid.from_world_coords(4.5, 1.5);
         assert_eq!(field.get_allocation(c0x, c0y), Some(0));
         assert_eq!(field.get_allocation(c1x, c1y), Some(1));
+    }
+
+    #[test]
+    fn test_allocate_trajectory_with_plan_reuses_plan_and_exact_grid_size() {
+        let width = 30;
+        let height = 25;
+        let grid = Grid2D::new(vec![vec![0; height]; width], 0.5).with_blur_radius(1.0);
+
+        let mapf_result = MapfResult {
+            trajectories: vec![
+                Trajectory {
+                    poses: vec![
+                        Isometry2::new(Vector2::new(1.0, 2.0), 0.0),
+                        Isometry2::new(Vector2::new(2.0, 2.0), 0.0),
+                        Isometry2::new(Vector2::new(3.0, 2.0), 0.0),
+                    ],
+                },
+                Trajectory {
+                    poses: vec![
+                        Isometry2::new(Vector2::new(1.0, 5.0), 0.0),
+                        Isometry2::new(Vector2::new(2.0, 5.0), 0.0),
+                        Isometry2::new(Vector2::new(3.0, 5.0), 0.0),
+                    ],
+                },
+            ],
+            footprints: vec![
+                Arc::new(parry2d::shape::Ball::new(0.45)),
+                Arc::new(parry2d::shape::Ball::new(0.45)),
+            ],
+            discretization_timestep: 1.0,
+        };
+
+        let semantic_plan = mapf_post(&mapf_result);
+
+        let pos_t0 = vec![
+            CurrentPosition {
+                semantic_position: SemanticWaypoint { agent: 0, trajectory_index: 0 },
+                real_position: (1.0, 2.0),
+            },
+            CurrentPosition {
+                semantic_position: SemanticWaypoint { agent: 1, trajectory_index: 0 },
+                real_position: (1.0, 5.0),
+            },
+        ];
+        let pos_t1 = vec![
+            CurrentPosition {
+                semantic_position: SemanticWaypoint { agent: 0, trajectory_index: 1 },
+                real_position: (2.0, 2.0),
+            },
+            CurrentPosition {
+                semantic_position: SemanticWaypoint { agent: 1, trajectory_index: 1 },
+                real_position: (2.0, 5.0),
+            },
+        ];
+
+        let field0 = grid.allocate_trajectory_with_plan(&mapf_result, &semantic_plan, &pos_t0);
+        assert_eq!(field0.width(), width);
+        assert_eq!(field0.height(), height);
+        assert!(field0.get_alloc_for_agent(0).is_some());
+        assert!(field0.get_alloc_for_agent(1).is_some());
+
+        let field1 = grid.allocate_trajectory_with_plan(&mapf_result, &semantic_plan, &pos_t1);
+        assert_eq!(field1.width(), width);
+        assert_eq!(field1.height(), height);
+        let (x0, y0) = grid.from_world_coords(2.0, 2.0);
+        let (x1, y1) = grid.from_world_coords(2.0, 5.0);
+        assert_eq!(field1.get_allocation(x0, y0), Some(0));
+        assert_eq!(field1.get_allocation(x1, y1), Some(1));
     }
 }
