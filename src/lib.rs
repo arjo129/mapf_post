@@ -225,6 +225,60 @@ pub struct SemanticPlan {
 }
 
 impl SemanticPlan {
+    /// Builds a [`SemanticPlan`] directly from per-agent trajectory lengths and
+    /// explicit Type-2 dependencies `(blocked_waypoint, prerequisite_waypoint)`
+    /// without running geometric collision detection.
+    ///
+    /// Type-1 sequential edges `(agent, i - 1) -> (agent, i)` are added
+    /// automatically. Each `(blocked, prereq)` pair records that advancing past
+    /// `blocked` requires `prereq.agent` to have moved past
+    /// `prereq.trajectory_index` (matching `comes_before(&blocked)` containing
+    /// `prereq`).
+    pub fn from_dependencies(
+        trajectory_lengths: &[usize],
+        dependencies: &[(SemanticWaypoint, SemanticWaypoint)],
+    ) -> Self {
+        let mut plan = Self {
+            num_agents: trajectory_lengths.len(),
+            ..Default::default()
+        };
+
+        for (agent, &len) in trajectory_lengths.iter().enumerate() {
+            for trajectory_index in 0..len {
+                plan.add_waypoint(&SemanticWaypoint {
+                    agent,
+                    trajectory_index,
+                });
+                let wp_id = plan.waypoints.len() - 1;
+                if trajectory_index == 0 {
+                    plan.depends_on_all_of.insert(wp_id, Vec::new());
+                } else {
+                    plan.depends_on_all_of.insert(wp_id, vec![wp_id - 1]);
+                    plan.potential_successors.insert(wp_id - 1, vec![wp_id]);
+                }
+            }
+        }
+
+        for &(blocked, prereq) in dependencies {
+            let Some(&blocked_id) = plan.agent_time_to_wp_id.get(&blocked) else {
+                continue;
+            };
+            let Some(&prereq_id) = plan.agent_time_to_wp_id.get(&prereq) else {
+                continue;
+            };
+            let deps = plan.depends_on_all_of.entry(blocked_id).or_default();
+            if !deps.contains(&prereq_id) {
+                deps.push(prereq_id);
+            }
+            let succs = plan.potential_successors.entry(prereq_id).or_default();
+            if !succs.contains(&blocked_id) {
+                succs.push(blocked_id);
+            }
+        }
+
+        plan
+    }
+
     fn add_waypoint(&mut self, waypoint: &SemanticWaypoint) {
         self.agent_time_to_wp_id
             .insert(*waypoint, self.waypoints.len());
@@ -1466,5 +1520,51 @@ mod tests {
         let field = grid.allocate_trajectory(&mapf_result, &positions);
         assert!(field.get_alloc_for_agent(0).is_some());
         assert!(field.get_alloc_for_agent(1).is_some());
+    }
+
+    #[test]
+    fn test_from_dependencies_matches_claim_dict_gating() {
+        // Agent 0 has 3 waypoints (0..=2); Agent 1 has 3 waypoints (0..=2).
+        // Agent 1 leaving wp 0 requires Agent 0 to have moved past wp 1 (i.e. reached wp 2).
+        let plan = SemanticPlan::from_dependencies(
+            &[3, 3],
+            &[(
+                SemanticWaypoint {
+                    agent: 1,
+                    trajectory_index: 0,
+                },
+                SemanticWaypoint {
+                    agent: 0,
+                    trajectory_index: 1,
+                },
+            )],
+        );
+
+        // Agent 0 at wp 0 -> Agent 1 is held at wp 0 (end_id == 1 means loop stopped at 0->1).
+        let claims_blocked = plan.get_claim_dict(&[
+            SemanticWaypoint {
+                agent: 0,
+                trajectory_index: 0,
+            },
+            SemanticWaypoint {
+                agent: 1,
+                trajectory_index: 0,
+            },
+        ]);
+        assert_eq!(claims_blocked[&0].end_id, 3);
+        assert_eq!(claims_blocked[&1].end_id, 1);
+
+        // Agent 0 reaches wp 2 (> 1) -> Agent 1 is released all the way to the end.
+        let claims_unblocked = plan.get_claim_dict(&[
+            SemanticWaypoint {
+                agent: 0,
+                trajectory_index: 2,
+            },
+            SemanticWaypoint {
+                agent: 1,
+                trajectory_index: 0,
+            },
+        ]);
+        assert_eq!(claims_unblocked[&1].end_id, 3);
     }
 }
