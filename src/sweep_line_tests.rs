@@ -207,6 +207,43 @@ fn test_sweep_line_matches_bruteforce() {
     }
 }
 
+/// A crowd with mixed footprint sizes, on both sides of the origin, where agents
+/// keep entering cells that others have vacated.
+#[test]
+fn test_crowd_matches_bruteforce() {
+    let mut seed = 1u32;
+    let mut random = |n: u32| {
+        seed = seed.wrapping_mul(1664525).wrapping_add(1013904223);
+        (seed >> 16) % n
+    };
+    let paths: Vec<Vec<(f32, f32)>> = (0..40)
+        .map(|agent| {
+            let (mut x, mut y) = ((agent % 8) as f32 - 4.0, (agent / 8) as f32 - 2.5);
+            (0..30)
+                .map(|_| {
+                    let pose = (x, y);
+                    match random(5) {
+                        0 => x += 1.0,
+                        1 => x -= 1.0,
+                        2 => y += 1.0,
+                        3 => y -= 1.0,
+                        _ => {}
+                    }
+                    pose
+                })
+                .collect()
+        })
+        .collect();
+    let mut mapf_result = mapf_result_from(&paths, 0.49);
+    for footprint in mapf_result.footprints.iter_mut().step_by(7) {
+        *footprint = Arc::new(parry2d::shape::Ball::new(1.3));
+    }
+
+    let expected = brute_force_type2_edges(&mapf_result);
+    assert!(expected.len() > 1000);
+    assert_eq!(type2_edges_of(&mapf_post(&mapf_result)), expected);
+}
+
 /// A scene and its 90-degree rotation must yield identical edges,
 /// since ball footprints make collisions rotation-invariant.
 /// Tests that the sort-by-Y branch agrees with the sort-by-X branch.
