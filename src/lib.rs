@@ -1051,48 +1051,71 @@ pub fn mapf_post(mapf_result: &MapfResult) -> SemanticPlan {
     // Target-occupancy clearance check:
     // Ensure that before `agent_a` departs `poses[i]` into `poses[i + 1]`, any other `agent_b`
     // occupying a pose overlapping `poses[i + 1]` at `t <= i` has vacated that region.
-    let num_agents = mapf_result.trajectories.len();
-    for agent_a in 0..num_agents {
+    // Poses are bucketed by the grid cells their AABB touches: overlapping AABBs always share a
+    // cell, so only poses in the same cells need checking.
+    let pose_aabbs: Vec<Vec<Aabb>> = mapf_result
+        .trajectories
+        .iter()
+        .zip(&mapf_result.footprints)
+        .map(|(traj, shape)| traj.poses.iter().map(|p| shape.compute_aabb(p)).collect())
+        .collect();
+    let cell_size = pose_aabbs
+        .iter()
+        .flatten()
+        .map(|aabb| aabb.extents().max())
+        .fold(0.0, f32::max);
+    let cells = |aabb: &Aabb| {
+        let cell = |v: f32| (v / cell_size).floor() as i32;
+        let (x0, x1) = (cell(aabb.mins.x), cell(aabb.maxs.x));
+        let (y0, y1) = (cell(aabb.mins.y), cell(aabb.maxs.y));
+        (x0..=x1).flat_map(move |x| (y0..=y1).map(move |y| (x, y)))
+    };
+    let mut poses_in_cell: HashMap<(i32, i32), Vec<(usize, usize)>> = HashMap::new();
+    for (agent, aabbs) in pose_aabbs.iter().enumerate() {
+        // The last pose is never vacated, so it cannot create a dependency.
+        for (t, aabb) in aabbs.iter().enumerate().take(aabbs.len().saturating_sub(1)) {
+            for cell in cells(aabb) {
+                poses_in_cell.entry(cell).or_default().push((agent, t));
+            }
+        }
+    }
+
+    let mut nearby = Vec::new();
+    for (agent_a, aabbs) in pose_aabbs.iter().enumerate() {
         let traj_a = &mapf_result.trajectories[agent_a].poses;
         let shape_a = &*mapf_result.footprints[agent_a];
         for i in 0..traj_a.len().saturating_sub(1) {
             let curr_pose = &traj_a[i];
             let next_pose = &traj_a[i + 1];
-            for agent_b in 0..num_agents {
-                if agent_a == agent_b {
-                    continue;
-                }
+            nearby.clear();
+            for cell in cells(&aabbs[i + 1]) {
+                let poses = poses_in_cell.get(&cell).into_iter().flatten();
+                nearby.extend(poses.filter(|&&(agent_b, t)| agent_b != agent_a && t <= i));
+            }
+            nearby.sort_unstable();
+            nearby.dedup();
+            for &(agent_b, t) in &nearby {
                 let traj_b = &mapf_result.trajectories[agent_b].poses;
-                if traj_b.len() < 2 {
+                let shape_b = &*mapf_result.footprints[agent_b];
+                if !shapes_overlap(next_pose, shape_a, &traj_b[t], shape_b) {
                     continue;
                 }
-                let shape_b = &*mapf_result.footprints[agent_b];
-                let max_t = i.min(traj_b.len() - 2);
-                for t in 0..=max_t {
-                    if !shapes_overlap(next_pose, shape_a, &traj_b[t], shape_b) {
-                        continue;
-                    }
-                    if t == i {
-                        if let Some(dep_next_pose) = traj_b.get(t + 1) {
-                            if shapes_overlap(curr_pose, shape_a, dep_next_pose, shape_b) {
-                                continue;
-                            }
-                        }
-                    }
-                    if let Some(clear_step) = ((t + 1)..traj_b.len())
-                        .find(|&step| !shapes_overlap(next_pose, shape_a, &traj_b[step], shape_b))
-                    {
-                        semantic_plan.requires_comes_after(
-                            &SemanticWaypoint {
-                                agent: agent_b,
-                                trajectory_index: clear_step - 1,
-                            },
-                            &SemanticWaypoint {
-                                agent: agent_a,
-                                trajectory_index: i,
-                            },
-                        );
-                    }
+                if t == i && shapes_overlap(curr_pose, shape_a, &traj_b[t + 1], shape_b) {
+                    continue;
+                }
+                if let Some(clear_step) = ((t + 1)..traj_b.len())
+                    .find(|&step| !shapes_overlap(next_pose, shape_a, &traj_b[step], shape_b))
+                {
+                    semantic_plan.requires_comes_after(
+                        &SemanticWaypoint {
+                            agent: agent_b,
+                            trajectory_index: clear_step - 1,
+                        },
+                        &SemanticWaypoint {
+                            agent: agent_a,
+                            trajectory_index: i,
+                        },
+                    );
                 }
             }
         }
